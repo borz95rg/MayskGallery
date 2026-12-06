@@ -23,6 +23,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -48,6 +49,7 @@ fun AlbumsScreen(
     s: UiSettings,
     openAlbum: String?,
     onOpenAlbum: (String?) -> Unit,
+    selection: SelectionState,
     onOpen: (list: List<MediaItem>, index: Int) -> Unit,
 ) {
     val albums = remember(items) {
@@ -58,17 +60,27 @@ fun AlbumsScreen(
     val current = albums.firstOrNull { it.name == openAlbum }
 
     if (current != null) {
-        BackHandler { onOpenAlbum(null) }
+        // В режиме выбора «Назад» сначала закрывает выбор (обработчик в MayskRoot).
+        BackHandler(enabled = !selection.active) { onOpenAlbum(null) }
+        val blocks = remember(current.items) { singleBlock(current.items) }
         Column(Modifier.fillMaxSize()) {
-            ScreenTitle(current.name) {
-                IconButton(onClick = { onOpenAlbum(null) }) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.ArrowBack, "Назад",
-                        tint = MaterialTheme.colorScheme.onBackground,
-                    )
+            if (selection.active) {
+                SelectionTopBar(selection, current.items)
+            } else {
+                ScreenTitle(current.name) {
+                    TextButton(onClick = { selection.begin() }) { Text("Выбрать") }
+                    IconButton(onClick = { onOpenAlbum(null) }) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack, "Назад",
+                            tint = MaterialTheme.colorScheme.onBackground,
+                        )
+                    }
                 }
             }
-            MediaGrid(current.items, s, onOpen = { onOpen(current.items, it) })
+            SelectableMediaGrid(
+                blocks = blocks, s = s, selection = selection, onOpen = onOpen,
+                contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 110.dp),
+            )
         }
         return
     }

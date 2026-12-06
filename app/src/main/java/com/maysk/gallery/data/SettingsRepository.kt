@@ -121,6 +121,15 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    /** Массово добавить/убрать из избранного одной записью, без переключения туда-обратно. */
+    suspend fun setFavorites(keys: Collection<String>, favorite: Boolean) {
+        if (keys.isEmpty()) return
+        context.dataStore.edit { p ->
+            val cur = p[Keys.FAVORITES] ?: emptySet()
+            p[Keys.FAVORITES] = if (favorite) cur + keys else cur - keys.toSet()
+        }
+    }
+
     private inline fun <reified E : Enum<E>> enumOr(name: String?, default: E): E =
         name?.let { n -> enumValues<E>().firstOrNull { it.name == n } } ?: default
 }

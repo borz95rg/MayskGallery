@@ -105,6 +105,17 @@ private fun RootContent(vm: MainViewModel) {
     var pendingBulkDelete by remember { mutableStateOf<List<MediaItem>?>(null) }
     var vaultUnlocked by remember { mutableStateOf(false) }
 
+    // ---- единый режим выбора для галереи, видео, альбомов, поиска и подборок ----
+    val selection = rememberSelectionState()
+    SelectionScope(selection, "$tab|${openAlbum.orEmpty()}|${filter?.first.orEmpty()}")
+    // Объявлен после обработчика вкладок, поэтому «Назад» сначала закрывает выбор.
+    BackHandler(enabled = selection.active) { selection.clear() }
+    val selectedItems = remember(items, selection.keys) {
+        if (selection.keys.isEmpty()) emptyList() else items.filter { it.key in selection.keys }
+    }
+    val hideProgress by vm.hideProgress.collectAsStateWithLifecycle()
+    var hideBatch by remember { mutableStateOf<List<java.io.File>?>(null) }
+
     // сейф закрывается при выходе из вкладки и при сворачивании приложения
     LaunchedEffect(tab) { if (tab != 3) vaultUnlocked = false }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -206,8 +217,14 @@ private fun RootContent(vm: MainViewModel) {
     fun performDelete(itemsToDelete: List<MediaItem>) {
         if (itemsToDelete.isEmpty()) return
         if (Build.VERSION.SDK_INT >= 30) {
-            val pi = MediaStore.createTrashRequest(ctx.contentResolver, itemsToDelete.map { it.uri }, true)
-            deleteLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+            try {
+                val pi = MediaStore.createTrashRequest(ctx.contentResolver, itemsToDelete.map { it.uri }, true)
+                deleteLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+            } catch (e: RuntimeException) {
+                // недоступный URI или файл уже удалён другим приложением
+                Toast.makeText(ctx, "Не удалось запросить удаление. Обновляю список…", Toast.LENGTH_SHORT).show()
+                vm.reload()
+            }
         } else {
             // Не удаляем безвозвратно на Android 10 и старше: там нет API
             // системной корзины MediaStore, поэтому безопаснее отменить действие.
@@ -241,6 +258,39 @@ private fun RootContent(vm: MainViewModel) {
                 } else {
                     Toast.makeText(ctx, "Не удалось удалить оригинал", Toast.LENGTH_SHORT).show()
                 }
+            }
+        }
+    }
+
+    // ---- массовое скрытие в сейф: копия проверена → системный запрос удаления оригиналов ----
+    val hideLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
+        val copies = hideBatch
+        hideBatch = null
+        if (res.resultCode == android.app.Activity.RESULT_OK) {
+            Toast.makeText(ctx, "Скрыто в сейф: ${copies?.size ?: 0}", Toast.LENGTH_SHORT).show()
+            selection.clear()
+        } else if (copies != null) {
+            // Оригиналы остались — убираем копии, чтобы не было дублей.
+            vm.discardVaultCopies(copies)
+            Toast.makeText(ctx, "Отменено: файлы остались в галерее", Toast.LENGTH_SHORT).show()
+        }
+        vm.reload()
+    }
+    fun hideSelected(list: List<MediaItem>) {
+        if (Build.VERSION.SDK_INT < 30 || list.isEmpty()) return
+        vm.hideManyToVault(list) { okItems, files, failed ->
+            if (failed > 0) Toast.makeText(
+                ctx, "Не удалось скопировать: $failed ${filesWord(failed)}. Они остались в галерее.", Toast.LENGTH_LONG,
+            ).show()
+            if (okItems.isEmpty()) return@hideManyToVault
+            try {
+                hideBatch = files
+                val pi = MediaStore.createDeleteRequest(ctx.contentResolver, okItems.map { it.uri })
+                hideLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+            } catch (e: RuntimeException) {
+                hideBatch = null
+                vm.discardVaultCopies(files)
+                Toast.makeText(ctx, "Не удалось запросить удаление оригиналов. Сейф не изменён.", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -289,11 +339,12 @@ private fun RootContent(vm: MainViewModel) {
                         Text("Загрузка…", color = MaterialTheme.colorScheme.onBackground)
                     }
                     else -> when (tab) {
-                        0 -> GalleryScreen(items.filterNot { it.isVideo }, s,
-                            onOpen = { list, i -> viewer = ViewerState(list, i) },
-                            onDeleteSelected = { selected -> pendingBulkDelete = selected })
-                        1 -> AlbumsScreen(items, s, openAlbum, { openAlbum = it }) { list, i -> viewer = ViewerState(list, i) }
-                        2 -> SearchScreen(items, labels, progress, s) { list, i -> viewer = ViewerState(list, i) }
+                        0 -> {
+                            val photos = remember(items) { items.filterNot { it.isVideo } }
+                            GalleryScreen(photos, s, selection, onOpen = { list, i -> viewer = ViewerState(list, i) })
+                        }
+                        1 -> AlbumsScreen(items, s, openAlbum, { openAlbum = it }, selection) { list, i -> viewer = ViewerState(list, i) }
+                        2 -> SearchScreen(items, labels, progress, s, selection) { list, i -> viewer = ViewerState(list, i) }
                         3 -> SecretTab(
                             vault = vm.vault,
                             items = secretItems,
@@ -313,15 +364,22 @@ private fun RootContent(vm: MainViewModel) {
                             selfieCountOverride = selfieCount,
                         )
                         6 -> {
-                            val videos = items.filter { it.isVideo }
-                            GalleryScreen(videos, s,
-                                onOpen = { list, i -> viewer = ViewerState(list, i) },
-                                onDeleteSelected = { selected -> pendingBulkDelete = selected })
+                            val videos = remember(items) { items.filter { it.isVideo } }
+                            GalleryScreen(videos, s, selection, title = "Видео",
+                                onOpen = { list, i -> viewer = ViewerState(list, i) })
                         }
                         7 -> {
                             val f = filter
+                            // Подборка — снимок списка; убираем из неё уже удалённые файлы.
+                            val live = remember(f, items) {
+                                val existing = items.mapTo(HashSet()) { it.key }
+                                (f?.second ?: emptyList()).filter { it.key in existing }
+                            }
+                            val blocks = remember(live) { singleBlock(live) }
                             Column(Modifier.fillMaxSize()) {
-                                ScreenTitle(f?.first ?: "") {
+                                if (selection.active) SelectionTopBar(selection, live)
+                                else ScreenTitle(f?.first ?: "") {
+                                    if (live.isNotEmpty()) TextButton(onClick = { selection.begin() }) { Text("Выбрать") }
                                     androidx.compose.material3.IconButton(onClick = { tab = 5 }) {
                                         Icon(
                                             Icons.AutoMirrored.Filled.ArrowBack, "Назад",
@@ -329,7 +387,10 @@ private fun RootContent(vm: MainViewModel) {
                                         )
                                     }
                                 }
-                                MediaGrid(f?.second ?: emptyList(), s, onOpen = { viewer = ViewerState(f?.second ?: emptyList(), it) })
+                                SelectableMediaGrid(
+                                    blocks = blocks, s = s, selection = selection,
+                                    onOpen = { list, i -> viewer = ViewerState(list, i) },
+                                )
                             }
                         }
                         8 -> TrashScreen(s) { list, i -> viewer = ViewerState(list, i) }
@@ -368,18 +429,67 @@ private fun RootContent(vm: MainViewModel) {
         }
 
         if (viewer == null && editing == null && tab != 14) {
-            OriginalDock(
-                selected = when (tab) { 0 -> 0; 6 -> 2; else -> 1 },
-                s = s,
-                modifier = Modifier.align(Alignment.BottomCenter),
-            ) { tab = when (it) { 0 -> 0; 2 -> 6; else -> 5 } }
+            if (selection.active) {
+                val allFav = selectedItems.isNotEmpty() && selectedItems.all { it.key in s.favorites }
+                SelectionActionBar(
+                    count = selectedItems.size,
+                    s = s,
+                    allFavorite = allFav,
+                    onShare = { shareMedia(ctx, selectedItems) },
+                    onFavorite = {
+                        // Явная команда: если все уже в избранном — убрать, иначе добавить недостающие.
+                        vm.setFavorites(selectedItems, favorite = !allFav)
+                        Toast.makeText(
+                            ctx,
+                            if (allFav) "Убрано из избранного: ${selectedItems.size}" else "Добавлено в избранное: ${selectedItems.size}",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        selection.clear()
+                    },
+                    // Скрытие с удалением оригинала требует системного запроса MediaStore (Android 11+).
+                    onHide = if (Build.VERSION.SDK_INT >= 30) ({ hideSelected(selectedItems) }) else null,
+                    onDelete = { pendingBulkDelete = selectedItems },
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
+            } else {
+                OriginalDock(
+                    selected = when (tab) { 0 -> 0; 6 -> 2; else -> 1 },
+                    s = s,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                ) { tab = when (it) { 0 -> 0; 2 -> 6; else -> 5 } }
+            }
+        }
+
+        hideProgress?.let { (done, total) ->
+            AlertDialog(
+                onDismissRequest = {},
+                title = { Text("Перенос в сейф") },
+                text = {
+                    Column {
+                        Text("Копирование и проверка: $done из $total")
+                        Spacer(Modifier.height(12.dp))
+                        androidx.compose.material3.LinearProgressIndicator(
+                            progress = { done.toFloat() / total.coerceAtLeast(1) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Оригиналы будут удалены только после вашего подтверждения.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                confirmButton = {},
+                dismissButton = { TextButton(onClick = { vm.cancelHide() }) { Text("Отмена") } },
+            )
         }
 
         pendingBulkDelete?.let { selected ->
             AlertDialog(
                 onDismissRequest = { pendingBulkDelete = null },
                 title = { Text("Переместить в корзину?") },
-                text = { Text("Будет перемещено ${selected.size} файлов — фото и видео. Их можно будет восстановить из корзины Android.") },
+                text = { Text("${selected.size} ${filesWord(selected.size)} будет перемещено в корзину Android. Их можно будет восстановить из корзины.") },
                 confirmButton = {
                     TextButton(onClick = { pendingBulkDelete = null; performDelete(selected) }) { Text("Удалить (${selected.size})") }
                 },

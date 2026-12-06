@@ -204,6 +204,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { repo.toggleFavorite(item.key) }
     }
 
+    /** Массовое избранное: добавляет/убирает явно, уже избранные не переключаются обратно. */
+    fun setFavorites(items: List<MediaItem>, favorite: Boolean) {
+        val keys = items.map { it.key }
+        viewModelScope.launch { repo.setFavorites(keys, favorite) }
+    }
+
     fun checkUpdate(manual: Boolean) {
         viewModelScope.launch {
             UpdateChecker.check()
@@ -234,6 +240,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             refreshSecret()
             if (ok) reload()
             done(ok)
+        }
+    }
+
+    /** (скопировано, всего) пока идёт массовое скрытие в сейф, иначе null */
+    private val _hideProgress = MutableStateFlow<Pair<Int, Int>?>(null)
+    val hideProgress: StateFlow<Pair<Int, Int>?> = _hideProgress.asStateFlow()
+    private var hideJob: Job? = null
+
+    /**
+     * Массовое скрытие: копирует файлы в сейф с проверкой. Оригиналы НЕ трогает —
+     * их удаление запрашивает UI через системный диалог. При отмене копии удаляются.
+     * [onDone] получает успешно скопированные файлы, их копии в сейфе и число ошибок.
+     */
+    fun hideManyToVault(items: List<MediaItem>, onDone: (List<MediaItem>, List<java.io.File>, Int) -> Unit) {
+        if (hideJob?.isActive == true || items.isEmpty()) return
+        hideJob = viewModelScope.launch {
+            val okItems = ArrayList<MediaItem>()
+            val files = ArrayList<java.io.File>()
+            var failed = 0
+            _hideProgress.value = 0 to items.size
+            try {
+                withContext(Dispatchers.IO) {
+                    items.forEachIndexed { i, item ->
+                        ensureActive()
+                        val f = vault.hideFile(item)
+                        if (f != null) { okItems += item; files += f } else failed++
+                        _hideProgress.value = (i + 1) to items.size
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { vault.discard(files) }
+                _hideProgress.value = null
+                refreshSecret()
+                throw e
+            }
+            _hideProgress.value = null
+            refreshSecret()
+            onDone(okItems, files, failed)
+        }
+    }
+
+    fun cancelHide() { hideJob?.cancel() }
+
+    /** Пользователь отказался удалять оригиналы — убираем копии, чтобы не было дублей. */
+    fun discardVaultCopies(files: List<java.io.File>) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { vault.discard(files) }
+            refreshSecret()
         }
     }
 

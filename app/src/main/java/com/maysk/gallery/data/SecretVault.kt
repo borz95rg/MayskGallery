@@ -62,7 +62,7 @@ class SecretVault(private val context: Context) {
     // ---------- файлы ----------
 
     fun list(): List<MediaItem> =
-        dir.walkTopDown().filter { it.isFile }
+        dir.walkTopDown().filter { it.isFile && !it.name.startsWith(".") }
             .sortedByDescending { it.lastModified() }
             .map { f ->
                 val display = f.name.substringAfter("__", f.name)
@@ -83,17 +83,46 @@ class SecretVault(private val context: Context) {
             }.toList()
 
     /** Копирует файл в сейф. Оригинал удаляет вызывающий код (нужно подтверждение системы). */
-    fun hide(item: MediaItem): Boolean = try {
+    fun hide(item: MediaItem): Boolean = hideFile(item) != null
+
+    /**
+     * Безопасное копирование в сейф: пишем во временный файл, проверяем размер,
+     * затем атомарно переименовываем. При любой ошибке частичная копия удаляется,
+     * а оригинал не трогается. Возвращает файл в сейфе или null.
+     */
+    fun hideFile(item: MediaItem): File? {
         val albumName = item.bucket.replace(Regex("[^\\p{L}\\p{N} _.-]"), "_").take(60).ifBlank { "Без альбома" }
         val albumDir = File(dir, albumName).apply { mkdirs() }
-        val target = File(albumDir, "${item.key}__${item.name}")
-        context.contentResolver.openInputStream(item.uri)?.use { input ->
-            target.outputStream().use { input.copyTo(it) }
-        } ?: error("no stream")
-        target.setLastModified(item.dateMillis)
-        true
-    } catch (e: Exception) {
-        false
+        val safeName = item.name.replace('/', '_').ifBlank { item.key }
+        var target = File(albumDir, "${item.key}__$safeName")
+        var n = 1
+        while (target.exists()) target = File(albumDir, "${item.key}_${n++}__$safeName")
+        val tmp = File(albumDir, ".${target.name}.part")
+        return try {
+            val copied = context.contentResolver.openInputStream(item.uri)?.use { input ->
+                java.io.FileOutputStream(tmp).use { out ->
+                    val bytes = input.copyTo(out)
+                    out.fd.sync()
+                    bytes
+                }
+            } ?: -1L
+            val sizeOk = copied > 0L && (item.sizeBytes <= 0L || copied == item.sizeBytes)
+            if (!sizeOk || !tmp.renameTo(target)) {
+                tmp.delete()
+                null
+            } else {
+                target.setLastModified(item.dateMillis)
+                target
+            }
+        } catch (e: Exception) {
+            tmp.delete()
+            null
+        }
+    }
+
+    /** Откат: удалить копии, если пользователь не разрешил удалить оригиналы. */
+    fun discard(files: List<File>) {
+        files.forEach { f -> if (f.canonicalPath.startsWith(dir.canonicalPath)) f.delete() }
     }
 
     /** Возвращает файл в общую галерею (Pictures/Restored) и удаляет из сейфа. */

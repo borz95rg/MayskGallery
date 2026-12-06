@@ -5,7 +5,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -58,13 +58,17 @@ fun formatDuration(ms: Long): String {
 }
 
 /** Превью фото/видео. Скругление, тень и анимация берутся из настроек. */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun MediaThumb(
     item: MediaItem,
     s: UiSettings,
     favorite: Boolean,
     modifier: Modifier = Modifier,
-    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
+    // onClick должен быть последним: вызовы вида MediaThumb(item, s, fav) { … } передают его трейлинг-лямбдой.
+    /** null — нажатия обрабатывает родитель (например, сетка с выбором). */
+    onClick: (() -> Unit)?,
 ) {
     val shape = s.shape()
     val progress = remember { Animatable(if (s.animation == AnimStyle.NONE) 1f else 0f) }
@@ -103,7 +107,11 @@ fun MediaThumb(
             .shadow(s.shadowDp(), shape, clip = false)
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .clickable(onClick = onClick)
+            .then(
+                if (onClick != null || onLongClick != null)
+                    Modifier.combinedClickable(onClick = onClick ?: {}, onLongClick = onLongClick)
+                else Modifier
+            )
     ) {
         AsyncImage(
             model = item.uri,

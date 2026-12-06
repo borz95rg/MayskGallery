@@ -17,6 +17,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +37,7 @@ fun SearchScreen(
     labels: Map<String, List<String>>,
     progress: Pair<Int, Int>?,
     s: UiSettings,
+    selection: SelectionState,
     onOpen: (list: List<MediaItem>, index: Int) -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
@@ -47,8 +49,14 @@ fun SearchScreen(
     }
     val searching = query.isNotBlank() || category != null
 
+    val shown = if (searching) results else emptyList()
+    val blocks = remember(shown) { singleBlock(shown) }
+
     Column(Modifier.fillMaxSize()) {
-        ScreenTitle("AI Поиск")
+        if (selection.active) SelectionTopBar(selection, shown)
+        else ScreenTitle("AI Поиск") {
+            if (shown.isNotEmpty()) TextButton(onClick = { selection.begin() }) { Text("Выбрать") }
+        }
 
         OutlinedTextField(
             value = query,
@@ -74,11 +82,13 @@ fun SearchScreen(
         )
         Spacer(Modifier.height(8.dp))
 
-        MediaGrid(
-            items = if (searching) results else emptyList(),
+        SelectableMediaGrid(
+            blocks = blocks,
             s = s,
-            onOpen = { onOpen(results, it) },
-            header = {
+            selection = selection,
+            onOpen = onOpen,
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 110.dp),
+            topContent = {
                 Column(
                     Modifier
                         .fillMaxWidth()
